@@ -8,6 +8,7 @@ Minimax H3 Latent Upscaler - ComfyUI inference node (pure 3D conv version)
 """
 import math
 import logging
+from collections import deque
 from numbers import Integral
 import torch
 import torch.nn as nn
@@ -155,6 +156,154 @@ def zero_module(module):
         p.detach().zero_()
     return module
 
+
+_CONV_SCRATCH_BUDGET_BYTES = 1 << 30
+
+
+def _is_canonical_contiguous(t):
+    # is_contiguous() alone ignores the strides of singleton axes.
+    if not t.is_contiguous():
+        return False
+    expected = 1
+    for size, stride in zip(reversed(t.shape), reversed(t.stride())):
+        if stride != expected:
+            return False
+        expected *= size
+    return True
+
+
+def _plain_module(m, expected):
+    return (
+        type(m) is expected and "forward" not in m.__dict__ and "_conv_forward" not in m.__dict__
+        and "_call_impl" not in m.__dict__ and "_wrapped_call_impl" not in m.__dict__
+        and getattr(m, "_compiled_call_impl", None) is None
+        and not m._forward_hooks and not m._forward_pre_hooks
+    )
+
+
+def _plain_sequence(m, *child_types):
+    return (
+        _plain_module(m, nn.Sequential) and len(m) == len(child_types)
+        and all(_plain_module(child, cls) for child, cls in zip(m, child_types))
+    )
+
+
+def _is_autocast_enabled(device_type):
+    try:
+        return torch.is_autocast_enabled(device_type)
+    except TypeError:  # PyTorch 2.2–2.3 has separate CPU and CUDA queries.
+        if device_type == "cpu":
+            return torch.is_autocast_cpu_enabled()
+        if device_type == "cuda":
+            return torch.is_autocast_enabled()
+        return True
+
+
+def _has_storage(t):
+    try:
+        t.data_ptr()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _fast_inference_env_ok(root, x):
+    return (
+        not torch.is_grad_enabled()
+        and _CONV_SCRATCH_BUDGET_BYTES > 0
+        and x.device.type in ("cpu", "cuda")
+        and not _is_autocast_enabled(x.device.type)
+        and _has_storage(x)
+        and not any(m.training for m in root.modules())
+        and not nn.modules.module._global_forward_hooks
+        and not nn.modules.module._global_forward_pre_hooks
+    )
+
+
+def _can_use_fast_inference(root, x, *bypassed_modules):
+    return (
+        _is_canonical_contiguous(x)
+        and _fast_inference_env_ok(root, x)
+        and all(_plain_module(m, cls) for m, cls in bypassed_modules)
+    )
+
+
+def _can_tile_conv3d(conv):
+    return (
+        type(conv) is nn.Conv3d and conv.stride == conv.dilation == (1, 1, 1)
+        and conv.padding_mode == "zeros" and isinstance(conv.padding, tuple)
+        and _is_canonical_contiguous(conv.weight)
+    )
+
+
+def _choose_temporal_chunk(x, conv, out_channels, out_t, out_h, out_w):
+    # Column + tile-buffer sizing proxy, not a total peak-VRAM cap. For q outputs:
+    # q * kernel_volume * in_frame + 2 * ((q + kt - 1) * in_frame + q * out_frame).
+    b, c, _, h, w = x.shape
+    in_frame = b * c * h * w * x.element_size()
+    out_frame = b * out_channels * out_h * out_w * x.element_size()
+    halo = 2 * (conv.kernel_size[0] - 1) * in_frame
+    per_frame = math.prod(conv.kernel_size) * in_frame + 2 * (in_frame + out_frame)
+    budget_chunk = max(1, (_CONV_SCRATCH_BUDGET_BYTES - halo) // per_frame)
+    if budget_chunk >= out_t:
+        return budget_chunk
+    # The destination stays live alongside each tile; avoid nearly full-size temporaries.
+    return min(budget_chunk, 32, max(1, out_t // 3))
+
+
+def _slice_with_temporal_zero_pad(x, t0, t1, kt, pt):
+    start, end = t0 - pt, t1 - pt + kt - 1
+    window = x[:, :, max(0, start):max(0, end)]
+    left = min(end - start, max(0, -start))
+    right = min(end - start, max(0, end - x.shape[2]))
+    if left or right:
+        window = F.pad(window, (0, 0, 0, 0, left, right))
+    return window
+
+
+def _conv3d_tile(x, conv, t0, t1):
+    pt, ph, pw = conv.padding
+    window = _slice_with_temporal_zero_pad(x, t0, t1, conv.kernel_size[0], pt)
+    return F.conv3d(window, conv.weight, conv.bias, padding=(0, ph, pw), groups=conv.groups)
+
+
+def _chunked_conv3d(x, conv):
+    if (
+        x.ndim != 5 or min(x.shape) <= 0
+        or not _is_canonical_contiguous(x) or not _can_tile_conv3d(conv)
+    ):
+        return conv(x)
+    out_t, out_h, out_w = (
+        n + 2 * p - k + 1 for n, p, k in zip(x.shape[2:], conv.padding, conv.kernel_size)
+    )
+    if min(out_t, out_h, out_w, conv.out_channels) <= 0:
+        return conv(x)
+    chunk_t = _choose_temporal_chunk(x, conv, conv.out_channels, out_t, out_h, out_w)
+    if chunk_t >= out_t:
+        return conv(x)
+    for t0 in range(0, out_t, chunk_t):
+        t1 = min(t0 + chunk_t, out_t)
+        tile = _conv3d_tile(x, conv, t0, t1)
+        if t0 == 0:
+            out = torch.empty(
+                (x.shape[0], conv.out_channels, out_t, out_h, out_w),
+                dtype=tile.dtype, device=tile.device,
+            )
+        out[:, :, t0:t1] = tile
+        del tile
+    return out
+
+
+def _can_fuse_temporal_conv(dw, pw):
+    return (
+        _can_tile_conv3d(dw) and _can_tile_conv3d(pw)
+        and dw.groups == dw.in_channels == dw.out_channels == pw.in_channels == pw.out_channels
+        and dw.kernel_size[1:] == (1, 1) and dw.padding[1:] == (0, 0)
+        and dw.kernel_size[0] == 2 * dw.padding[0] + 1
+        and pw.kernel_size == (1, 1, 1) and pw.padding == (0, 0, 0)
+    )
+
+
 class AttnBlock3D(nn.Module):
     def __init__(self, in_channels):
         super().__init__()
@@ -195,11 +344,48 @@ class ResBlockEmb3D(nn.Module):
         )
 
     def forward(self, x, emb):
-        h = self.in_layers(x)
+        fast_in = (
+            _can_use_fast_inference(self, x, (self.out_norm, nn.GroupNorm))
+            and _plain_sequence(self.in_layers, nn.GroupNorm, nn.SiLU, nn.Conv3d)
+            and _plain_sequence(self.out_layers, nn.SiLU, nn.Dropout, nn.Conv3d)
+        )
+        if fast_in:
+            h = self.in_layers[0](x)
+            h = F.silu(h, inplace=h.data_ptr() != x.data_ptr() and _is_canonical_contiguous(h))
+            h = _chunked_conv3d(h, self.in_layers[2])
+        else:
+            h = self.in_layers(x)
         emb_out = self.emb_layers(emb).type(h.dtype)
         while len(emb_out.shape) < len(h.shape):
             emb_out = emb_out[..., None]
         scale, shift = torch.chunk(emb_out, 2, dim=1)
+        # emb_layers hooks may have installed hooks or enabled dropout since fast_in.
+        fast_out = (
+            _can_use_fast_inference(self, h, (self.out_norm, nn.GroupNorm))
+            and _is_canonical_contiguous(x)
+            and _plain_sequence(self.out_layers, nn.SiLU, nn.Dropout, nn.Conv3d)
+        )
+        if fast_out:
+            norm_input_ptr = h.data_ptr()
+            h = self.out_norm(h)
+            if (
+                h.data_ptr() not in (norm_input_ptr, x.data_ptr()) and _is_canonical_contiguous(h)
+                and torch.broadcast_shapes(h.shape, scale.shape, shift.shape) == h.shape
+            ):
+                h.mul_(1 + scale).add_(shift)
+            else:
+                h = h * (1 + scale) + shift
+            F.silu(h, inplace=True)
+            h = _chunked_conv3d(h, self.out_layers[2])
+            residual = self.skip(x)
+            if (
+                torch.is_tensor(residual)
+                and h.data_ptr() != x.data_ptr()
+                and _is_canonical_contiguous(h) and _is_canonical_contiguous(residual)
+                and h.shape == residual.shape and h.dtype == residual.dtype
+            ):
+                return h.add_(residual)
+            return residual + h
         h = self.out_norm(h) * (1 + scale) + shift
         h = self.out_layers(h)
         return self.skip(x) + h
@@ -218,12 +404,40 @@ class TemporalConv(nn.Module):
         nn.init.zeros_(self.pwconv.bias)
 
     def forward(self, x):
-        identity = x
+        fast = (
+            x.ndim == 5 and min(x.shape) > 0
+            and _can_use_fast_inference(
+                self, x, (self.norm, nn.GroupNorm),
+                (self.dwconv, nn.Conv3d), (self.pwconv, nn.Conv3d),
+            )
+            and _can_fuse_temporal_conv(self.dwconv, self.pwconv)
+        )
         h = self.norm(x)
-        h = F.silu(h)
+        reuse = (
+            fast and h.data_ptr() != x.data_ptr() and _is_canonical_contiguous(h)
+            and h.shape == x.shape and h.dtype == x.dtype
+        )
+        h = F.silu(h, inplace=reuse)
+        if reuse:
+            t, height, width = h.shape[2:]
+            chunk_t = _choose_temporal_chunk(h, self.dwconv, self.pwconv.out_channels, t, height, width)
+            if chunk_t < t:
+                pending = deque()
+                for t0 in range(0, t, chunk_t):
+                    t1 = min(t0 + chunk_t, t)
+                    dw = _conv3d_tile(h, self.dwconv, t0, t1)
+                    pending.append((t0, t1, x[:, :, t0:t1] + self.pwconv(dw)))
+                    del dw
+                    # When writing back to h, keep the next window's left halo intact.
+                    safe_end = t1 - self.dwconv.padding[0] if t1 < t else t1
+                    while pending and pending[0][1] <= safe_end:
+                        start, end, tile = pending.popleft()
+                        h[:, :, start:end] = tile
+                        del tile
+                return h
         h = self.dwconv(h)
         h = self.pwconv(h)
-        return identity + h
+        return x + h
 
 # ==========================================
 # Pure-3D backbone (identical to training code)
@@ -290,6 +504,16 @@ class LatentResizer3D(nn.Module):
                 spatial_lattice, tuple(x.shape[-2:]), tuple(size[1:]), size[0],
             )
             x = resize_h3_patch_lattice(x, size[1], size[2])
+            # The permuted resize view prevents decoder tiling; keep it if hooks or overrides can observe it.
+            if (
+                not _is_canonical_contiguous(x)
+                and _fast_inference_env_ok(self, x)
+                and all(_plain_module(m, type(m)) for m in self.modules())
+                and all(type(b) in (ResBlockEmb3D, TemporalConv, AttnBlock3D) for b in self.out_blocks)
+                and type(self.norm_out) is nn.GroupNorm
+                and type(self.conv_out) is nn.Conv3d
+            ):
+                x = x.clone(memory_format=torch.contiguous_format)
         else:
             x = F.interpolate(x, size=size, mode="trilinear", align_corners=False)
 
@@ -300,10 +524,12 @@ class LatentResizer3D(nn.Module):
             else:
                 x = b(x)
 
-        x = self.norm_out(x)
-        x = F.silu(x)
-        x = self.conv_out(x)
-        return x
+        fast = _can_use_fast_inference(self, x, (self.norm_out, nn.GroupNorm), (self.conv_out, nn.Conv3d))
+        h = self.norm_out(x)
+        reuse = fast and h.data_ptr() != x.data_ptr() and _is_canonical_contiguous(h)
+        del x
+        h = F.silu(h, inplace=reuse)
+        return _chunked_conv3d(h, self.conv_out) if reuse else self.conv_out(h)
 
 # ==========================================
 # Model loading
@@ -681,8 +907,8 @@ class MinimaxH3LatentUpscaler3D(io.ComfyNode):
         print(f"[MinimaxH3-3D] Latent {w_in}x{h_in} -> {w_out}x{h_out} | "
               f"Pixels {w_out * downsample}x{h_out * downsample} | scale={effective_scale:.3f}")
 
-        # 4. Inference. Keep the full temporal sequence intact: GroupNorm and the
-        #    stacked 3D/temporal convolutions make naive temporal chunking non-equivalent.
+        # 4. GroupNorm sees the full sequence. During inference, individual 3D
+        #    and temporal convolutions can tile along T with exact halos.
         out = upscale_clean_video_exact(
             s,
             model_name=model_name,
